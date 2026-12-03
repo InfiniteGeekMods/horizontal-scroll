@@ -1,4 +1,4 @@
-// BG3 Horizontal Wheel: passes the mouse's horizontal wheel (tilt or thumb wheel) to the game's UI,
+// Horizontal Scroll: passes the mouse's horizontal wheel (tilt or thumb wheel) to the game's UI,
 // so a panel that scrolls sideways moves under the cursor the way the main wheel moves it up and down.
 //
 // How it works, all found in bg3.exe (hwheel/README.md, "How it works", has the addresses):
@@ -15,6 +15,11 @@
 //     if not, logging both so a game patch that moves things can be diagnosed offline.
 //   - A list that can't scroll sideways passes the side wheel on instead of swallowing it ("Letting a
 //     list that can't scroll sideways pass the side wheel on", below).
+//   - The side wheel's first step is a reversed step of 1, which the hotbar, reading sideways steps
+//     backward, takes the right way; a list that keeps it gets the rest (OnSdlEvent).
+//   - For a mouse with one wheel, an SDL event filter turns the main wheel into the side wheel while a
+//     key (ModifierWheel, Shift by default) is held, and drops the up-and-down event only if a list
+//     kept the first sideways step ("The main wheel with a key held", below).
 
 #include <windows.h>
 
@@ -69,22 +74,79 @@ struct Settings {
     bool invert = false;
     // 120 per notch is Windows' WHEEL_DELTA, the unit the game itself uses for the main wheel (it
     // multiplies SDL's notch count by 120), so 100 percent scrolls as far as one main-wheel notch.
-    int speedPercent = 100;
+    // 200 is what the ini has always shipped with.
+    int speedPercent = 200;
     // How many wheel events to log, so a test run shows what arrived without growing the log.
-    int logEvents = 20;
+    int logEvents = 0;
+    // SDL_Keymod bits that turn the main wheel sideways while any is held; 0 for none. Shift by
+    // default, the Windows convention for sideways scrolling with one wheel.
+    uint16_t modifier = kModShift;
+    static constexpr uint16_t kModShift = 0x0003;  // KMOD_LSHIFT | KMOD_RSHIFT
+    static constexpr uint16_t kModCtrl = 0x00C0;   // KMOD_LCTRL | KMOD_RCTRL
+    static constexpr uint16_t kModAlt = 0x0300;    // KMOD_LALT | KMOD_RALT
 } g_set;
+
+// The ini a player gets on first run. The zip ships no ini: a file the DLL writes isn't one Vortex
+// installed, so an update or a purge leaves the player's edits alone. Values match g_set's defaults.
+const char kDefaultIni[] =
+    "[HorizontalWheel]\r\n"
+    "; 0 turns the mod off without removing it.\r\n"
+    "Enabled=1\r\n"
+    "; 1 if panels scroll the opposite way from the wheel.\r\n"
+    "Invert=0\r\n"
+    "; Hold this key and roll the main wheel to scroll sideways: Shift, Ctrl, Alt, or Off.\r\n"
+    "ModifierWheel=Shift\r\n"
+    "; How far one wheel step scrolls sideways; 100 matches one step of the main wheel.\r\n"
+    "SpeedPercent=200\r\n"
+    "; How many wheel events to write to BG3HorizontalWheel.log; 0 for none.\r\n"
+    "LogEvents=0\r\n";
+
+// Writes the default ini if there is none. CREATE_NEW never touches an existing file.
+void WriteDefaultIni(const wchar_t* path)
+{
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS) Log("ini: none found, and writing the default failed (error %lu)", err);
+        return;
+    }
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(f, kDefaultIni, (DWORD)(sizeof(kDefaultIni) - 1), &wrote, nullptr);
+    CloseHandle(f);
+    Log(ok ? "ini: none found, wrote the default" : "ini: none found, writing the default failed");
+}
 
 void ReadSettings()
 {
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sBG3HorizontalWheel.ini", g_dir);
-    g_set.enabled = GetPrivateProfileIntW(L"HorizontalWheel", L"Enabled", 1, path) != 0;
-    g_set.invert = GetPrivateProfileIntW(L"HorizontalWheel", L"Invert", 0, path) != 0;
-    int s = (int)GetPrivateProfileIntW(L"HorizontalWheel", L"SpeedPercent", 100, path);
+    WriteDefaultIni(path);
+    const Settings def;
+    g_set.enabled = GetPrivateProfileIntW(L"HorizontalWheel", L"Enabled", def.enabled, path) != 0;
+    g_set.invert = GetPrivateProfileIntW(L"HorizontalWheel", L"Invert", def.invert, path) != 0;
+    int s = (int)GetPrivateProfileIntW(L"HorizontalWheel", L"SpeedPercent", def.speedPercent, path);
     g_set.speedPercent = s < 10 ? 10 : (s > 1000 ? 1000 : s);
-    g_set.logEvents = (int)GetPrivateProfileIntW(L"HorizontalWheel", L"LogEvents", 20, path);
-    Log("settings: Enabled=%d Invert=%d SpeedPercent=%d LogEvents=%d", g_set.enabled, g_set.invert,
-        g_set.speedPercent, g_set.logEvents);
+    g_set.logEvents = (int)GetPrivateProfileIntW(L"HorizontalWheel", L"LogEvents", def.logEvents, path);
+    // An ini from 1.0.1 or earlier has no ModifierWheel line, so it gets the default.
+    wchar_t mod[16];
+    GetPrivateProfileStringW(L"HorizontalWheel", L"ModifierWheel", L"Shift", mod, 16, path);
+    const char* modName = "Shift";
+    if (_wcsicmp(mod, L"Shift") == 0) {
+        g_set.modifier = Settings::kModShift;
+    } else if (_wcsicmp(mod, L"Ctrl") == 0) {
+        g_set.modifier = Settings::kModCtrl;
+        modName = "Ctrl";
+    } else if (_wcsicmp(mod, L"Alt") == 0) {
+        g_set.modifier = Settings::kModAlt;
+        modName = "Alt";
+    } else if (_wcsicmp(mod, L"Off") == 0) {
+        g_set.modifier = 0;
+        modName = "Off";
+    } else {
+        Log("ini: ModifierWheel=%ls is not Shift, Ctrl, Alt, or Off; using Shift", mod);
+    }
+    Log("settings: Enabled=%d Invert=%d ModifierWheel=%s SpeedPercent=%d LogEvents=%d", g_set.enabled,
+        g_set.invert, modName, g_set.speedPercent, g_set.logEvents);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -419,6 +481,11 @@ constexpr int kSiViewportWidth = 0x60 / 8;
 using SvWheelFn = void (*)(void* viewer, void* args);
 SvWheelFn g_svWheelOrig = nullptr;
 std::atomic<int> g_passLogged{0};
+// Sideways steps a ScrollViewer kept for itself. The main wheel's filter reads it around its first
+// step to learn whether a list, rather than a preview helper such as the hotbar's, took that step.
+std::atomic<int> g_svKept{0};
+// True once any ScrollViewer path runs through SvWheel. Set while the DLL loads, before the UI exists.
+bool g_svHooked = false;
 
 void SvWheel(void* viewer, void* args)
 {
@@ -442,6 +509,7 @@ void SvWheel(void* viewer, void* args)
             g_passLogged++;
             Log("viewer %p has no scroll info: kept", viewer);
         }
+        g_svKept++;
     }
     g_svWheelOrig(viewer, args);
 }
@@ -472,6 +540,7 @@ void InstallPassOn()
             VirtualProtect((void*)&q[k], sizeof(void*), old, &old);
             Log("ScrollViewer wheel slot at +0x%llx -> pass-on wrapper", (unsigned long long)Rva(&q[k]));
             patched++;
+            g_svHooked = true;
         }
     }
     Log("ScrollViewer wheel method at +0x%llx; %d vtable slot(s) patched", (unsigned long long)Rva(fn), patched);
@@ -508,6 +577,7 @@ void InstallPassOn()
             continue;
         }
         Log("direct call %d at +0x%llx -> pass-on wrapper", i, (unsigned long long)Rva(sites[i]));
+        g_svHooked = true;
     }
 }
 
@@ -518,41 +588,84 @@ using WheelFn = bool (*)(void* view, int x, int y, int rotation);
 
 std::atomic<int> g_logged{0};
 
-void Deliver(int rotation)
+// Logs why a step never reached the view, while LogEvents lasts. Always false, for Deliver to return.
+bool NotSent(int rotation, const char* from, const char* why)
 {
-    uint8_t* mgr = CapturedMgr();
-    if (!mgr) return;  // the game hasn't sent any input yet
-    uint8_t flags = *(volatile uint8_t*)(mgr + kMgrFlags);
-    if ((flags & 0x10) && *(void* volatile*)(mgr + kMgrViewGate) == nullptr) return;  // as the game
+    if (g_logged.load() < g_set.logEvents) {
+        g_logged++;
+        Log("hwheel rotation %d from the %s: not sent (%s)", rotation, from, why);
+    }
+    return false;
+}
 
-    auto cs = (CRITICAL_SECTION*)(mgr + kMgrLock);
-    int tries = 0;
-    while (!TryEnterCriticalSection(cs)) {
-        if (++tries >= kLockTries) return;  // the game drops the event too
+// Takes the UI lock, waiting up to kLockWaitUs for it. The game's own input function spins kLockTries
+// times (microseconds) and then drops the event. That was too short for a sideways step: in 1.1.0.6's
+// run, with the inventory open, 44% of Shift + wheel first steps found the lock busy, and a step with no
+// answer passes on as a plain notch that scrolls the list under the panel. The game's UI update holds the
+// lock for part of each frame, so after the spin this gives up the thread and tries again, for at most
+// one frame. Never EnterCriticalSection: a holder that waits on this thread would freeze the game.
+// `waitedUs` gets the time spent past the spin, for the log.
+constexpr int64_t kLockWaitUs = 12000;  // one frame at the engine's ~94 Hz is 10.6 ms, plus margin
+bool TakeUiLock(CRITICAL_SECTION* cs, int64_t* waitedUs)
+{
+    *waitedUs = 0;
+    for (int tries = 0; tries < kLockTries; tries++) {
+        if (TryEnterCriticalSection(cs)) return true;
         YieldProcessor();
     }
+    LARGE_INTEGER f, t0, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    for (;;) {
+        SwitchToThread();
+        bool got = TryEnterCriticalSection(cs) != 0;
+        QueryPerformanceCounter(&t);
+        *waitedUs = (t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart;
+        if (got) return true;
+        if (*waitedUs >= kLockWaitUs) return false;
+    }
+}
+
+// Sends one sideways step to the view. True only when the view says it acted on it; false when it
+// didn't, or the call never happened (no manager yet, the game's gate, the lock not taken, no view, or
+// the self-check off). `from` names the wheel in the log.
+bool Deliver(int rotation, const char* from)
+{
+    uint8_t* mgr = CapturedMgr();
+    if (!mgr) return NotSent(rotation, from, "no UI input yet");
+    uint8_t flags = *(volatile uint8_t*)(mgr + kMgrFlags);
+    if ((flags & 0x10) && *(void* volatile*)(mgr + kMgrViewGate) == nullptr)
+        return NotSent(rotation, from, "the game's view gate is shut");  // the game skips the view here too
+
+    auto cs = (CRITICAL_SECTION*)(mgr + kMgrLock);
+    int64_t waitedUs = 0;
+    if (!TakeUiLock(cs, &waitedUs)) return NotSent(rotation, from, "UI lock busy for 12 ms");
     void* view = *(void**)(mgr + kMgrView);
+    if (!view) {
+        LeaveCriticalSection(cs);
+        return NotSent(rotation, from, "no view");
+    }
     bool handled = false;
     int x = 0, y = 0;
-    if (view) {
-        int st = g_state.load();
-        if (st == 0) {
-            st = CheckSlots(view) ? 1 : -1;
-            g_state.store(st);
-        }
-        if (st == 1) {
-            const float* pos = *g_cursor;
-            x = (int)pos[0];  // truncation, as the game's cvttss2si
-            y = (int)pos[1];
-            auto fn = (WheelFn)(*(void***)view)[kSlotHWheel];
-            handled = fn(view, x, y, rotation);
-        }
+    int st = g_state.load();
+    if (st == 0) {
+        st = CheckSlots(view) ? 1 : -1;
+        g_state.store(st);
+    }
+    if (st == 1) {
+        const float* pos = *g_cursor;
+        x = (int)pos[0];  // truncation, as the game's cvttss2si
+        y = (int)pos[1];
+        auto fn = (WheelFn)(*(void***)view)[kSlotHWheel];
+        handled = fn(view, x, y, rotation);
     }
     LeaveCriticalSection(cs);
-    if (view && g_state.load() == 1 && g_logged.load() < g_set.logEvents) {
+    if (st == 1 && g_logged.load() < g_set.logEvents) {
         g_logged++;
-        Log("hwheel rotation %d at (%d, %d): %s", rotation, x, y, handled ? "handled" : "not handled");
+        Log("hwheel rotation %d at (%d, %d) from the %s: %s (lock wait %lld us)", rotation, x, y, from,
+            handled ? "handled" : "not handled", (long long)waitedUs);
     }
+    return handled;
 }
 
 // SDL2's SDL_MouseWheelEvent, version 2.30 (the game ships SDL2.dll 2.30.6).
@@ -586,8 +699,131 @@ int __cdecl OnSdlEvent(void*, void* ev)
     int rot = (int)g_carry;
     if (rot == 0) return 1;
     g_carry -= (float)rot;
-    Deliver(rot);
+    // Without SvWheel there is nothing to count, so the whole step goes as it is.
+    if (!g_svHooked) {
+        Deliver(rot, "side wheel");
+        return 1;
+    }
+    // The hotbar's helper reads a sideways step backward and moves one slot on any step, even a step of
+    // 1 (README, "Known gaps"; the 1.1.0.7 shaking). So the first step is a step of 1 the other way. If a
+    // list kept it, the rest follows, and the list ends up where the whole step would have put it. If it
+    // was handled but no list kept it, the hotbar took it and has already moved the right way, so nothing
+    // more is sent: one slot per event, which is one notch for 62 of 63 hotbar events in the 1.1.0.8 run.
+    int back = rot > 0 ? -1 : 1;
+    int kept0 = g_svKept.load();
+    Deliver(back, "side wheel, first (reversed)");
+    if (g_svKept.load() != kept0) Deliver(rot - back, "side wheel, rest");
     return 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The main wheel with a key held
+//
+// A mouse with one wheel has no side wheel to send. While ModifierWheel's key is held, an SDL event
+// filter sends each main-wheel step to the view as a sideways one. SDL runs the filter inside
+// SDL_PushEvent before any watch and before the queue, on the same thread as the watch above, and a
+// filter that returns 0 drops the event (SDL 2.30.6, SDL_events.c). The side wheel stays in the
+// watch, so it keeps working if another mod replaces this filter later.
+//
+// The view's "handled" can't decide alone: over the hotbar a preview helper takes a sideways step
+// before any ScrollViewer sees it and runs it the wrong way, while the plain wheel already scrolls
+// the hotbar right. So the filter sends a step of 1 (1/120 of a notch) first, and counts whether a
+// ScrollViewer kept it (g_svKept, in SvWheel). If one did, such as the party panel's, the rest of
+// the step goes sideways too and the game never sees the up-and-down event. Otherwise (the hotbar,
+// open ground, or the step never sent) the event goes on unchanged, so the hotbar scrolls and the
+// camera zooms as before. Probe 1.1.0.4 ran this (docs/hwheel analysis, 4.4): over the hotbar 52
+// first steps read "handled" with no ScrollViewer run, at the inventory the party panel kept 20, and
+// over open ground 8 read "not handled".
+//
+// A first step that finds the UI lock busy gets no answer and passes on as a plain notch, which
+// scrolls an inventory list up and down under the party panel. Deliver waits up to a frame for the
+// lock (TakeUiLock) so that this is rare.
+//
+// The hotbar's helper moves on each step of 1 as well, and with the passed-on notch behind it, the
+// hotbar shook back and forth when rolled fast (owner, 1.1.0.7; Shift + wheel with the mod off doesn't).
+// So a notch that comes soon after one whose first step was handled but kept by no list, at the same
+// spot, sends no step and passes on. Nothing is held back, and a notch that found the lock busy, or a
+// list's answer, never starts the skipping.
+constexpr uint32_t kSkipMs = 100;  // 248 of 257 hotbar gaps in the 1.1.0.7 run; a slower notch asks again
+constexpr int32_t kSkipPx = 8;     // all 248 of those notches were within 8 px of the one before
+bool g_skipping = false;           // the last notch's step was handled and kept by no list, or skipped
+uint32_t g_lastMs = 0;
+int32_t g_lastX = 0, g_lastY = 0;
+
+using SdlFilter = int(__cdecl*)(void* userdata, void* event);
+SdlFilter g_prevFilter = nullptr;  // the filter set before ours, if any; called for what we pass on
+void* g_prevUserdata = nullptr;
+using GetModStateFn = int(__cdecl*)();
+GetModStateFn g_getModState = nullptr;
+float g_mainCarry = 0;  // as g_carry, for the main wheel
+std::atomic<int> g_mainLogged{0};
+
+int PassOn(void* ev) { return g_prevFilter ? g_prevFilter(g_prevUserdata, ev) : 1; }
+
+int __cdecl OnSdlFilter(void*, void* ev)
+{
+    auto e = (const SdlWheel*)ev;
+    if (e->type != kSDL_MOUSEWHEEL || e->which == kSDL_TOUCH_MOUSEID) return PassOn(ev);
+    if (e->preciseX != 0.0f || e->preciseY == 0.0f) return PassOn(ev);
+    if ((g_getModState() & g_set.modifier) == 0) return PassOn(ev);
+    if (g_seen.load() < g_set.logEvents) {
+        g_seen++;
+        Log("SDL wheel with the key held: y=%d preciseY=%.3f direction=%u", e->y, e->preciseY, e->direction);
+    }
+    if (g_state.load() < 0) return PassOn(ev);
+    // Minus: SDL counts wheel up as positive, and wheel down scrolls right, as the hotbar does and as
+    // Windows apps do with Shift.
+    float v = -e->preciseY * (e->direction == 1 ? -1.0f : 1.0f) * (g_set.invert ? -1.0f : 1.0f);
+    g_mainCarry += v * 120.0f * (float)g_set.speedPercent / 100.0f;
+    int rot = (int)g_mainCarry;
+    if (rot == 0) return PassOn(ev);
+    g_mainCarry -= (float)rot;
+    // Without SvWheel there is nothing to count, so the view's answer to the whole step decides.
+    if (!g_svHooked) return Deliver(rot, "main wheel") ? 0 : PassOn(ev);
+    bool nearby = std::abs(e->mouseX - g_lastX) <= kSkipPx && std::abs(e->mouseY - g_lastY) <= kSkipPx;
+    bool skip = g_skipping && e->timestamp - g_lastMs <= kSkipMs && nearby;
+    g_lastMs = e->timestamp;
+    g_lastX = e->mouseX;
+    g_lastY = e->mouseY;
+    bool kept = false;
+    const char* what = "no step sent (a helper took the last notch's here), passed on";
+    if (!skip) {
+        int first = rot > 0 ? 1 : -1;
+        int kept0 = g_svKept.load();
+        bool handled = Deliver(first, "main wheel, first");
+        kept = g_svKept.load() != kept0;
+        g_skipping = handled && !kept;
+        if (kept && rot != first) Deliver(rot - first, "main wheel, rest");
+        what = kept ? "a list kept the first step; sent the rest, dropped the event" : "passed on";
+    }
+    if (g_mainLogged.load() < g_set.logEvents) {
+        g_mainLogged++;
+        Log("main wheel rotation %d: %s", rot, what);
+    }
+    return kept ? 0 : PassOn(ev);
+}
+
+// Sets the filter, keeping any earlier one to call. SDL_SetEventFilter also discards the events
+// queued at that moment (SDL_events.c); this runs once, as the game starts sending UI input.
+void InstallFilter(HMODULE sdl)
+{
+    if (g_set.modifier == 0) {
+        Log("ModifierWheel=Off; no SDL event filter");
+        return;
+    }
+    using GetFilter = int(__cdecl*)(SdlFilter* filter, void** userdata);
+    using SetFilter = void(__cdecl*)(SdlFilter filter, void* userdata);
+    auto get = (GetFilter)GetProcAddress(sdl, "SDL_GetEventFilter");
+    auto set = (SetFilter)GetProcAddress(sdl, "SDL_SetEventFilter");
+    g_getModState = (GetModStateFn)GetProcAddress(sdl, "SDL_GetModState");
+    if (!get || !set || !g_getModState) {
+        Log("SDL_GetEventFilter, SDL_SetEventFilter, or SDL_GetModState not found; no main-wheel scrolling");
+        return;
+    }
+    get(&g_prevFilter, &g_prevUserdata);
+    set(&OnSdlFilter, nullptr);
+    if (g_prevFilter) Log("SDL event filter set (previous: %p, called after ours)", (void*)g_prevFilter);
+    else Log("SDL event filter set (previous: none)");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -610,13 +846,14 @@ DWORD WINAPI Init(void*)
     }
     add(&OnSdlEvent, nullptr);
     Log("UI manager at %p; SDL event watch added", CapturedMgr());
+    InstallFilter(sdl);
     return 0;
 }
 
 void Start()
 {
     OpenLog();
-    Log("BG3 Horizontal Wheel 1.0.0");
+    Log("Horizontal Scroll " HW_VERSION);
     ReadSettings();
     if (!g_set.enabled) {
         Log("Enabled=0; doing nothing");
